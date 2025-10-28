@@ -10,7 +10,7 @@ from groq import Groq
 import PyPDF2
 import logging
 import numpy as np
-from sentence_transformers import SentenceTransformer
+import cohere
 import sys
 from pathlib import Path
 
@@ -30,11 +30,50 @@ load_dotenv()
 app = FastAPI(title="DocuChat RAG API")
 
 logger.info("🚀 DocuChat RAG API starting up...")
-logger.info("📦 Loading embedding model (sentence-transformers)...")
+logger.info("🔌 Using Cohere API for embeddings (zero memory footprint)...")
 
-# Load embedding model (this happens once at startup)
-embedding_model = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
-logger.info("✅ Embedding model loaded successfully!")
+# Initialize Cohere client (will be instantiated when needed)
+cohere_client = None
+
+def get_cohere_client():
+    """Get or create Cohere client"""
+    global cohere_client
+    if cohere_client is None:
+        api_key = os.getenv("COHERE_API_KEY")
+        if not api_key:
+            raise ValueError("COHERE_API_KEY not found in environment variables")
+        cohere_client = cohere.Client(api_key)
+        logger.info("✅ Cohere client initialized")
+    return cohere_client
+
+def get_embeddings(texts: List[str], input_type: str = "search_document") -> np.ndarray:
+    """Get embeddings from Cohere API
+
+    Args:
+        texts: List of texts to embed
+        input_type: Either "search_document" (for chunks) or "search_query" (for queries)
+
+    Returns:
+        numpy array of embeddings (1024 dimensions)
+    """
+    client = get_cohere_client()
+
+    # Cohere has a batch limit, process in batches if needed
+    batch_size = 96
+    all_embeddings = []
+
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i:i + batch_size]
+        response = client.embed(
+            texts=batch,
+            model="embed-english-v3.0",  # Best quality model
+            input_type=input_type
+        )
+        all_embeddings.extend(response.embeddings)
+
+    return np.array(all_embeddings)
+
+logger.info("✅ Cohere embedding system ready!")
 
 # CORS middleware
 app.add_middleware(
@@ -136,9 +175,9 @@ def find_relevant_chunks(query: str, session_id: str, top_k: int = 8, min_simila
     expanded_query = expand_query(query)
     logger.info(f"   🔍 Expanded query: {expanded_query[:100]}...")
 
-    # Create embedding for expanded query
-    logger.info("   📊 Creating query embedding...")
-    query_embedding = embedding_model.encode(expanded_query)
+    # Create embedding for expanded query using Cohere
+    logger.info("   📊 Creating query embedding via Cohere API...")
+    query_embedding = get_embeddings([expanded_query], input_type="search_query")[0]
 
     # Get stored chunks and embeddings from database
     session_data = db.get_session(session_id)
@@ -253,10 +292,10 @@ async def upload_documents(files: List[UploadFile] = File(...)):
         logger.info(f"✅ Created {len(chunks)} chunks")
         logger.info(f"   Example chunk: {chunks[0][:100]}...")
 
-        # RAG STEP 2: Create embeddings for each chunk
-        logger.info("🧠 CREATING EMBEDDINGS for all chunks...")
+        # RAG STEP 2: Create embeddings for each chunk via Cohere API
+        logger.info("🧠 CREATING EMBEDDINGS for all chunks via Cohere API...")
         logger.info("   ⏳ This may take a moment...")
-        chunk_embeddings = embedding_model.encode(chunks, show_progress_bar=False)
+        chunk_embeddings = get_embeddings(chunks, input_type="search_document")
         logger.info(f"✅ Created {len(chunk_embeddings)} embeddings (shape: {chunk_embeddings.shape})")
 
         # RAG STEP 3: Store chunks and embeddings in database
@@ -363,8 +402,9 @@ IMPORTANT: At the start of your answer, briefly acknowledge that this informatio
                 "rag_metadata": {
                     "chunks_retrieved": 0,
                     "retrieval_method": "general_knowledge_fallback",
-                    "embedding_model": "all-MiniLM-L6-v2",
-                    "min_threshold": "50%",
+                    "embedding_model": "cohere-embed-english-v3.0",
+                    "embedding_dimensions": 1024,
+                    "min_threshold": "45%",
                     "mode": "fallback",
                     "note": "No relevant chunks found in document - answered using Groq's general knowledge"
                 }
@@ -455,7 +495,8 @@ Answer the user's question accurately based on the context above. If the answer 
             "rag_metadata": {
                 "chunks_retrieved": len(relevant_chunks),
                 "retrieval_method": "semantic_similarity",
-                "embedding_model": "all-MiniLM-L6-v2"
+                "embedding_model": "cohere-embed-english-v3.0",
+                "embedding_dimensions": 1024
             }
         })
 
