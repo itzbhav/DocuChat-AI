@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.db
+*.sqlite
+.env
+db/*.db
+.vscode/
+.idea/
+*.log

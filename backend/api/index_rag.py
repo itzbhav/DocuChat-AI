@@ -11,6 +11,12 @@ import PyPDF2
 import logging
 import numpy as np
 from sentence_transformers import SentenceTransformer
+import sys
+from pathlib import Path
+
+# Add parent directory to path to import database module
+sys.path.append(str(Path(__file__).parent.parent))
+from db.database import db
 
 # Configure logging
 logging.basicConfig(
@@ -39,21 +45,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# In-memory storage for RAG
-class RAGStore:
-    def __init__(self):
-        self.chunks: Dict[str, List[str]] = {}  # session_id -> [chunk1, chunk2, ...]
-        self.embeddings: Dict[str, np.ndarray] = {}  # session_id -> embeddings matrix
-        self.chat_history: Dict[str, List[Dict]] = {}  # session_id -> chat messages
-
-rag_store = RAGStore()
-
 class QuestionRequest(BaseModel):
     question: str
     session_id: str
 
-def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 200) -> List[str]:
-    """Split text into overlapping chunks"""
+def chunk_text(text: str, chunk_size: int = 800, overlap: int = 150) -> List[str]:
+    """Split text into overlapping chunks with better precision"""
     chunks = []
     start = 0
     text_length = len(text)
@@ -61,6 +58,9 @@ def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 200) -> List[st
     while start < text_length:
         end = start + chunk_size
         chunk = text[start:end]
+
+        # Clean up chunk
+        chunk = chunk.strip()
 
         # Don't create tiny chunks at the end
         if len(chunk) > 100:
@@ -74,17 +74,21 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
     """Calculate cosine similarity between two vectors"""
     return np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b))
 
-def find_relevant_chunks(query: str, session_id: str, top_k: int = 3) -> List[Dict]:
-    """Find most relevant chunks using semantic search"""
-    logger.info(f"🔍 Finding top {top_k} relevant chunks...")
+def find_relevant_chunks(query: str, session_id: str, top_k: int = 5, min_similarity: float = 0.50) -> List[Dict]:
+    """Find most relevant chunks using semantic search with minimum similarity threshold"""
+    logger.info(f"🔍 Finding top {top_k} relevant chunks (min similarity: {min_similarity*100}%)...")
 
     # Create embedding for query
     logger.info("   📊 Creating query embedding...")
     query_embedding = embedding_model.encode(query)
 
-    # Get stored chunks and embeddings
-    chunks = rag_store.chunks.get(session_id, [])
-    chunk_embeddings = rag_store.embeddings.get(session_id)
+    # Get stored chunks and embeddings from database
+    session_data = db.get_session(session_id)
+    if not session_data:
+        logger.error("   ❌ No session data found in database!")
+        return []
+
+    chunks, chunk_embeddings = session_data
 
     if not chunks or chunk_embeddings is None:
         logger.error("   ❌ No chunks found for session!")
@@ -97,13 +101,19 @@ def find_relevant_chunks(query: str, session_id: str, top_k: int = 3) -> List[Di
         similarity = cosine_similarity(query_embedding, chunk_emb)
         similarities.append((idx, similarity, chunks[idx]))
 
-    # Sort by similarity and get top_k
+    # Sort by similarity
     similarities.sort(key=lambda x: x[1], reverse=True)
-    top_chunks = similarities[:top_k]
 
-    logger.info(f"   ✅ Top {len(top_chunks)} chunks found:")
+    # Filter by minimum similarity threshold AND limit to top_k
+    filtered_chunks = [(idx, score, text) for idx, score, text in similarities if score >= min_similarity]
+    top_chunks = filtered_chunks[:top_k]
+
+    if len(filtered_chunks) < len(similarities):
+        logger.warning(f"   ⚠️ Filtered out {len(similarities) - len(filtered_chunks)} chunks below {min_similarity*100}% similarity threshold")
+
+    logger.info(f"   ✅ {len(top_chunks)} relevant chunks found (above {min_similarity*100}% threshold):")
     for idx, (chunk_idx, score, chunk_text) in enumerate(top_chunks, 1):
-        logger.info(f"      #{idx}: Chunk {chunk_idx} (similarity: {score:.4f}) - {chunk_text[:80]}...")
+        logger.info(f"      #{idx}: Chunk {chunk_idx} (similarity: {score:.4f} = {score*100:.1f}%) - {chunk_text[:80]}...")
 
     return [
         {
@@ -133,6 +143,7 @@ async def upload_documents(files: List[UploadFile] = File(...)):
         logger.info("✅ Groq API key found")
 
         all_text = ""
+        total_file_size = 0
         session_id = str(hash(tuple([f.filename for f in files])))
         logger.info(f"🆔 Session ID created: {session_id}")
 
@@ -140,6 +151,7 @@ async def upload_documents(files: List[UploadFile] = File(...)):
         for idx, file in enumerate(files, 1):
             logger.info(f"📄 Processing file {idx}/{len(files)}: {file.filename}")
             content = await file.read()
+            total_file_size += len(content)
             logger.info(f"   📦 File size: {len(content)} bytes")
 
             with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(file.filename)[1]) as tmp:
@@ -179,7 +191,7 @@ async def upload_documents(files: List[UploadFile] = File(...)):
 
         # RAG STEP 1: Chunk the text
         logger.info("✂️ CHUNKING text into overlapping segments...")
-        chunks = chunk_text(all_text, chunk_size=1000, overlap=200)
+        chunks = chunk_text(all_text, chunk_size=800, overlap=150)
         logger.info(f"✅ Created {len(chunks)} chunks")
         logger.info(f"   Example chunk: {chunks[0][:100]}...")
 
@@ -189,11 +201,13 @@ async def upload_documents(files: List[UploadFile] = File(...)):
         chunk_embeddings = embedding_model.encode(chunks, show_progress_bar=False)
         logger.info(f"✅ Created {len(chunk_embeddings)} embeddings (shape: {chunk_embeddings.shape})")
 
-        # RAG STEP 3: Store chunks and embeddings
-        rag_store.chunks[session_id] = chunks
-        rag_store.embeddings[session_id] = chunk_embeddings
-        rag_store.chat_history[session_id] = []
-        logger.info(f"💾 Stored {len(chunks)} chunks and embeddings for session {session_id}")
+        # RAG STEP 3: Store chunks and embeddings in database
+        db.save_session(session_id, chunks, chunk_embeddings)
+
+        # Save document metadata to database
+        db.save_document(session_id, files[0].filename, total_file_size, len(chunks))
+
+        logger.info(f"💾 Stored {len(chunks)} chunks and embeddings in database for session {session_id}")
 
         logger.info("✅ RAG UPLOAD SUCCESSFUL!")
         logger.info("=" * 80)
@@ -222,11 +236,12 @@ async def ask_question(request: QuestionRequest):
     try:
         session_id = request.session_id
 
-        if session_id not in rag_store.chunks:
-            logger.error(f"❌ Session {session_id} not found!")
+        # Check if session exists in database
+        if not db.session_exists(session_id):
+            logger.error(f"❌ Session {session_id} not found in database!")
             raise HTTPException(status_code=404, detail="Session not found. Please upload documents first.")
 
-        logger.info("✅ Session found")
+        logger.info("✅ Session found in database")
 
         api_key = os.getenv("GROQ_API_KEY")
         if not api_key:
@@ -235,17 +250,74 @@ async def ask_question(request: QuestionRequest):
 
         # RAG STEP 4: Retrieve relevant chunks
         logger.info("🔍 RAG RETRIEVAL: Finding relevant chunks...")
-        relevant_chunks = find_relevant_chunks(request.question, session_id, top_k=3)
+        relevant_chunks = find_relevant_chunks(request.question, session_id, top_k=5, min_similarity=0.50)
 
         if not relevant_chunks:
-            raise HTTPException(status_code=500, detail="Could not retrieve relevant chunks")
+            logger.warning("⚠️ No chunks met the relevance threshold")
+            logger.info("🔄 FALLBACK MODE: Using Groq's general knowledge instead of document")
+
+            # Fallback to general knowledge mode
+            fallback_system_prompt = """You are a helpful AI assistant. The user asked a question that isn't directly answered in their uploaded document.
+
+Please answer their question using your general knowledge. Be helpful, accurate, and concise.
+
+IMPORTANT: At the start of your answer, briefly acknowledge that this information is from general knowledge, not their specific document."""
+
+            # Get recent chat history
+            history = db.get_recent_chat_messages(session_id, count=4)
+
+            messages = [
+                {"role": "system", "content": fallback_system_prompt}
+            ]
+
+            # Add recent chat history
+            for msg in history:
+                messages.append({"role": msg["role"], "content": msg["content"]})
+
+            # Add current question
+            messages.append({"role": "user", "content": request.question})
+
+            # Call Groq API with general knowledge mode
+            logger.info("🤖 GENERATING answer with Groq general knowledge...")
+            client = Groq(api_key=api_key)
+            response = client.chat.completions.create(
+                model="llama-3.3-70b-versatile",
+                messages=messages,
+                temperature=0.3,  # Slightly higher for general knowledge
+                max_tokens=4096
+            )
+
+            answer = response.choices[0].message.content
+            logger.info(f"✅ Received general knowledge answer ({len(answer)} chars)")
+
+            # Save to database with fallback metadata
+            rag_metadata_to_save = {
+                "chunks_retrieved": 0,
+                "retrieval_method": "general_knowledge_fallback",
+                "mode": "fallback"
+            }
+            db.save_chat_message(session_id, "user", request.question)
+            db.save_chat_message(session_id, "assistant", answer, None, rag_metadata_to_save)
+
+            return JSONResponse({
+                "answer": answer,
+                "sources": [],
+                "rag_metadata": {
+                    "chunks_retrieved": 0,
+                    "retrieval_method": "general_knowledge_fallback",
+                    "embedding_model": "all-MiniLM-L6-v2",
+                    "min_threshold": "50%",
+                    "mode": "fallback",
+                    "note": "No relevant chunks found in document - answered using Groq's general knowledge"
+                }
+            })
 
         # Combine relevant chunks
         context = "\n\n---\n\n".join([chunk["text"] for chunk in relevant_chunks])
         logger.info(f"📝 Combined context from {len(relevant_chunks)} chunks ({len(context)} chars)")
 
-        # Build conversation history
-        history = rag_store.chat_history.get(session_id, [])
+        # Get recent conversation history from database (last 4 messages)
+        history = db.get_recent_chat_messages(session_id, count=4)
 
         # RAG STEP 5: Generate answer using retrieved context
         system_prompt = f"""You are a helpful AI assistant. Answer questions based ONLY on the following context retrieved from the document:
@@ -259,9 +331,9 @@ Answer the user's question accurately based on the context above. If the answer 
             {"role": "system", "content": system_prompt}
         ]
 
-        # Add recent chat history
-        for msg in history[-4:]:
-            messages.append(msg)
+        # Add recent chat history (already limited to 4 messages from database)
+        for msg in history:
+            messages.append({"role": msg["role"], "content": msg["content"]})
 
         # Add current question
         messages.append({"role": "user", "content": request.question})
@@ -282,10 +354,27 @@ Answer the user's question accurately based on the context above. If the answer 
         logger.info(f"✅ Received answer ({len(answer)} chars)")
         logger.info(f"💬 Answer preview: {answer[:100]}...")
 
-        # Save to history
-        rag_store.chat_history[session_id].append({"role": "user", "content": request.question})
-        rag_store.chat_history[session_id].append({"role": "assistant", "content": answer})
-        logger.info(f"💾 Saved to history (now {len(rag_store.chat_history[session_id])} messages)")
+        # Save to database
+        sources_data = [
+            {
+                "content": chunk["text"][:300] + "..." if len(chunk["text"]) > 300 else chunk["text"],
+                "metadata": {
+                    "chunk_index": chunk["chunk_idx"],
+                    "similarity_score": round(chunk["similarity"], 4)
+                }
+            }
+            for chunk in relevant_chunks
+        ]
+
+        # Save with RAG metadata
+        rag_metadata_to_save = {
+            "chunks_retrieved": len(relevant_chunks),
+            "retrieval_method": "semantic_similarity",
+            "mode": "rag"
+        }
+        db.save_chat_message(session_id, "user", request.question)
+        db.save_chat_message(session_id, "assistant", answer, sources_data, rag_metadata_to_save)
+        logger.info(f"💾 Saved question and answer to database")
 
         # Prepare sources with similarity scores
         sources = [
@@ -319,20 +408,70 @@ Answer the user's question accurately based on the context above. If the answer 
         logger.error(f"❌ QUESTION ERROR: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.get("/api/documents")
+async def get_documents():
+    """Get all uploaded documents"""
+    logger.info("📋 GET DOCUMENTS REQUEST")
+    try:
+        documents = db.get_all_documents()
+        logger.info(f"✅ Retrieved {len(documents)} documents from database")
+        return JSONResponse({"documents": documents})
+    except Exception as e:
+        logger.error(f"❌ GET DOCUMENTS ERROR: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/history/{session_id}")
+async def get_history(session_id: str):
+    """Get chat history for a session"""
+    logger.info(f"📜 GET HISTORY REQUEST: {session_id}")
+    try:
+        if not db.session_exists(session_id):
+            raise HTTPException(status_code=404, detail="Session not found")
+
+        history = db.get_chat_history(session_id)
+        logger.info(f"✅ Retrieved {len(history)} messages from database")
+        return JSONResponse({"history": history})
+    except HTTPException as he:
+        raise
+    except Exception as e:
+        logger.error(f"❌ GET HISTORY ERROR: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/sessions")
+async def get_sessions():
+    """Get all chat sessions with metadata (title, preview, last accessed)"""
+    logger.info("📋 GET SESSIONS REQUEST")
+    try:
+        sessions = db.get_all_sessions_with_metadata()
+        logger.info(f"✅ Retrieved {len(sessions)} sessions from database")
+        return JSONResponse({"sessions": sessions})
+    except Exception as e:
+        logger.error(f"❌ GET SESSIONS ERROR: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.delete("/api/documents/{session_id}")
+async def delete_document(session_id: str):
+    """Delete a document and all its data"""
+    logger.info(f"🗑️ DELETE DOCUMENT REQUEST: {session_id}")
+    try:
+        if not db.session_exists(session_id):
+            raise HTTPException(status_code=404, detail="Document not found")
+
+        db.delete_document(session_id)
+        logger.info("✅ Document deleted successfully from database")
+        return JSONResponse({"message": "Document deleted successfully"})
+    except HTTPException as he:
+        raise
+    except Exception as e:
+        logger.error(f"❌ DELETE DOCUMENT ERROR: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
 @app.delete("/api/session/{session_id}")
 async def delete_session(session_id: str):
-    """Delete a session and free up memory"""
-    logger.info(f"🗑️ DELETE SESSION REQUEST: {session_id}")
-    if session_id in rag_store.chunks:
-        del rag_store.chunks[session_id]
-        logger.info(f"✓ Deleted chunks for {session_id}")
-    if session_id in rag_store.embeddings:
-        del rag_store.embeddings[session_id]
-        logger.info(f"✓ Deleted embeddings for {session_id}")
-    if session_id in rag_store.chat_history:
-        del rag_store.chat_history[session_id]
-        logger.info(f"✓ Deleted chat history for {session_id}")
-    logger.info("✅ Session deleted successfully")
+    """Delete a session from database (legacy endpoint)"""
+    logger.info(f"🗑️ DELETE SESSION REQUEST (legacy): {session_id}")
+    db.delete_document(session_id)
+    logger.info("✅ Session deleted successfully from database")
     return {"message": "Session deleted successfully"}
 
 # Vercel serverless function handler

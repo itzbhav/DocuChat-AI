@@ -1,7 +1,0 @@
-fastapi
-python-dotenv
-groq
-python-multipart
-PyPDF2
-sentence-transformers
-numpy
