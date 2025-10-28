@@ -3,6 +3,10 @@ const nextConfig = {
   reactStrictMode: true,
   swcMinify: true,
   async rewrites() {
+    // Debug: Log backend URL during build
+    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || 'http://backend:8000'
+    console.log('🔧 Backend URL configured:', backendUrl)
+
     return [
       {
         source: '/api/:path*',
