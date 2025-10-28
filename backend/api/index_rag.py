@@ -49,20 +49,52 @@ class QuestionRequest(BaseModel):
     question: str
     session_id: str
 
-def chunk_text(text: str, chunk_size: int = 800, overlap: int = 150) -> List[str]:
-    """Split text into overlapping chunks with better precision"""
+def chunk_text_smart(text: str, chunk_size: int = 1000, overlap: int = 200) -> List[str]:
+    """Smart chunking with semantic boundary detection"""
+    chunks = []
+
+    # Split by paragraphs first (better semantic boundaries)
+    paragraphs = text.split('\n\n')
+
+    current_chunk = ""
+    for para in paragraphs:
+        para = para.strip()
+        if not para:
+            continue
+
+        # If adding this paragraph exceeds chunk size
+        if len(current_chunk) + len(para) > chunk_size:
+            if current_chunk:
+                chunks.append(current_chunk.strip())
+                # Overlap: keep last part of current chunk
+                overlap_text = current_chunk[-overlap:] if len(current_chunk) > overlap else current_chunk
+                current_chunk = overlap_text + " " + para
+            else:
+                # Paragraph itself is too long, split it
+                current_chunk = para
+        else:
+            current_chunk += ("\n\n" if current_chunk else "") + para
+
+    # Add the last chunk
+    if current_chunk.strip():
+        chunks.append(current_chunk.strip())
+
+    # If no paragraphs detected, fall back to character-based chunking
+    if len(chunks) == 0:
+        return chunk_text_basic(text, chunk_size, overlap)
+
+    return chunks
+
+def chunk_text_basic(text: str, chunk_size: int = 1000, overlap: int = 200) -> List[str]:
+    """Fallback: Basic character-based chunking"""
     chunks = []
     start = 0
     text_length = len(text)
 
     while start < text_length:
         end = start + chunk_size
-        chunk = text[start:end]
+        chunk = text[start:end].strip()
 
-        # Clean up chunk
-        chunk = chunk.strip()
-
-        # Don't create tiny chunks at the end
         if len(chunk) > 100:
             chunks.append(chunk)
 
@@ -74,13 +106,39 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
     """Calculate cosine similarity between two vectors"""
     return np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b))
 
-def find_relevant_chunks(query: str, session_id: str, top_k: int = 5, min_similarity: float = 0.50) -> List[Dict]:
+def expand_query(query: str) -> str:
+    """Expand query with synonyms and related terms for better retrieval"""
+    # Simple query expansion - add common variations
+    expansions = {
+        'limit damage': 'limit damage prevent minimize reduce mitigate',
+        'spoofing': 'spoofing impersonation fake email phishing',
+        'ransomware': 'ransomware malware encryption attack cyber threat',
+        'phishing': 'phishing scam email fraud social engineering',
+        'how do i': 'how to method steps process guide',
+        'what is': 'what is definition meaning explanation',
+    }
+
+    query_lower = query.lower()
+    expanded = query
+
+    for key, expansion in expansions.items():
+        if key in query_lower:
+            expanded = f"{query} {expansion}"
+            break
+
+    return expanded
+
+def find_relevant_chunks(query: str, session_id: str, top_k: int = 8, min_similarity: float = 0.45) -> List[Dict]:
     """Find most relevant chunks using semantic search with minimum similarity threshold"""
     logger.info(f"🔍 Finding top {top_k} relevant chunks (min similarity: {min_similarity*100}%)...")
 
-    # Create embedding for query
+    # Expand query for better retrieval
+    expanded_query = expand_query(query)
+    logger.info(f"   🔍 Expanded query: {expanded_query[:100]}...")
+
+    # Create embedding for expanded query
     logger.info("   📊 Creating query embedding...")
-    query_embedding = embedding_model.encode(query)
+    query_embedding = embedding_model.encode(expanded_query)
 
     # Get stored chunks and embeddings from database
     session_data = db.get_session(session_id)
@@ -189,9 +247,9 @@ async def upload_documents(files: List[UploadFile] = File(...)):
             logger.error("❌ No text could be extracted!")
             raise HTTPException(status_code=400, detail="No text could be extracted from documents")
 
-        # RAG STEP 1: Chunk the text
-        logger.info("✂️ CHUNKING text into overlapping segments...")
-        chunks = chunk_text(all_text, chunk_size=800, overlap=150)
+        # RAG STEP 1: Chunk the text with smart semantic boundaries
+        logger.info("✂️ SMART CHUNKING text with semantic boundaries...")
+        chunks = chunk_text_smart(all_text, chunk_size=1000, overlap=200)
         logger.info(f"✅ Created {len(chunks)} chunks")
         logger.info(f"   Example chunk: {chunks[0][:100]}...")
 
@@ -248,9 +306,9 @@ async def ask_question(request: QuestionRequest):
             logger.error("❌ GROQ_API_KEY not found!")
             raise HTTPException(status_code=500, detail="Groq API key not configured")
 
-        # RAG STEP 4: Retrieve relevant chunks
+        # RAG STEP 4: Retrieve relevant chunks (increased from 5 to 8, lowered threshold slightly)
         logger.info("🔍 RAG RETRIEVAL: Finding relevant chunks...")
-        relevant_chunks = find_relevant_chunks(request.question, session_id, top_k=5, min_similarity=0.50)
+        relevant_chunks = find_relevant_chunks(request.question, session_id, top_k=8, min_similarity=0.45)
 
         if not relevant_chunks:
             logger.warning("⚠️ No chunks met the relevance threshold")
